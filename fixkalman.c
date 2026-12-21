@@ -1,11 +1,171 @@
 #include <stdint.h>
 #include <assert.h>
 
+#if !defined(FIXMATH_NO_64BIT) && !defined(FIXMATH_NO_ROUNDING) && \
+    (defined(__SSE2__) || defined(__aarch64__) || (defined(__ARM_FP) && (__ARM_FP & 8)) || \
+     defined(_M_X64) || defined(_M_ARM64))
+#include <math.h>
+#define FK_USE_HW_SQRT 1
+#endif
+
 #include "fixarray.h"
 #include "settings.h"
 
 #define EXTERN_INLINE_KALMAN INLINE
 #include "fixkalman.h"
+
+/************************************************************************/
+/* Internal inline Q16.16 fixed-point helpers                           */
+/* Exact bit-for-bit parity with libfixmath / libfixmatrix semantics.   */
+/************************************************************************/
+
+HOT STATIC_INLINE fix16_t fk_add(fix16_t a, fix16_t b)
+{
+#ifdef FIXMATH_NO_OVERFLOW
+    return a + b;
+#elif defined(__GNUC__) && (__GNUC__ >= 5 || defined(__clang__))
+    fix16_t sum;
+    return __builtin_add_overflow(a, b, &sum) ? fix16_overflow : sum;
+#else
+    uint32_t ua = (uint32_t)a;
+    uint32_t ub = (uint32_t)b;
+    uint32_t sum = ua + ub;
+    if (!((ua ^ ub) & 0x80000000u) && ((ua ^ sum) & 0x80000000u))
+        return fix16_overflow;
+    return (fix16_t)sum;
+#endif
+}
+
+HOT STATIC_INLINE fix16_t fk_sub(fix16_t a, fix16_t b)
+{
+#ifdef FIXMATH_NO_OVERFLOW
+    return a - b;
+#elif defined(__GNUC__) && (__GNUC__ >= 5 || defined(__clang__))
+    fix16_t diff;
+    return __builtin_sub_overflow(a, b, &diff) ? fix16_overflow : diff;
+#else
+    uint32_t ua = (uint32_t)a;
+    uint32_t ub = (uint32_t)b;
+    uint32_t diff = ua - ub;
+    if (((ua ^ ub) & 0x80000000u) && ((ua ^ diff) & 0x80000000u))
+        return fix16_overflow;
+    return (fix16_t)diff;
+#endif
+}
+
+#ifndef FIXMATH_NO_64BIT
+
+HOT STATIC_INLINE fix16_t fk_round_i64(int64_t sum)
+{
+#ifndef FIXMATH_NO_OVERFLOW
+    if (((uint64_t)(sum >> 47) + 1ULL) > 1ULL)
+        return fix16_overflow;
+#endif
+#ifdef FIXMATH_NO_ROUNDING
+    return (fix16_t)(sum >> 16);
+#else
+    int64_t adj = (sum < 0) ? (sum - 1) : sum;
+    return (fix16_t)((adj + 32768) >> 16);
+#endif
+}
+
+HOT STATIC_INLINE fix16_t fk_dot1(fix16_t a0, fix16_t b0)
+{
+    return fk_round_i64((int64_t)a0 * (int64_t)b0);
+}
+
+HOT STATIC_INLINE fix16_t fk_dot2(fix16_t a0, fix16_t a1, fix16_t b0, fix16_t b1)
+{
+    uint64_t sum = (uint64_t)((int64_t)a0 * (int64_t)b0)
+                 + (uint64_t)((int64_t)a1 * (int64_t)b1);
+    return fk_round_i64((int64_t)sum);
+}
+
+HOT STATIC_INLINE fix16_t fk_dot3(fix16_t a0, fix16_t a1, fix16_t a2,
+                                  fix16_t b0, fix16_t b1, fix16_t b2)
+{
+    uint64_t sum = (uint64_t)((int64_t)a0 * (int64_t)b0)
+                 + (uint64_t)((int64_t)a1 * (int64_t)b1)
+                 + (uint64_t)((int64_t)a2 * (int64_t)b2);
+    return fk_round_i64((int64_t)sum);
+}
+
+HOT STATIC_INLINE fix16_t fk_dot(const fix16_t *a, uint_fast8_t a_stride,
+                                 const fix16_t *b, uint_fast8_t b_stride,
+                                 uint_fast8_t n)
+{
+    uint64_t sum = 0;
+    while (n--)
+    {
+        sum += (uint64_t)((int64_t)(*a) * (int64_t)(*b));
+        a += a_stride;
+        b += b_stride;
+    }
+    return fk_round_i64((int64_t)sum);
+}
+
+#else
+
+HOT STATIC_INLINE fix16_t fk_dot(const fix16_t *a, uint_fast8_t a_stride,
+                                 const fix16_t *b, uint_fast8_t b_stride,
+                                 uint_fast8_t n)
+{
+    return fa16_dot(a, a_stride, b, b_stride, n);
+}
+
+#endif /* !FIXMATH_NO_64BIT */
+
+HOT STATIC_INLINE fix16_t fk_mul(fix16_t a, fix16_t b)
+{
+#if !defined(FIXMATH_NO_64BIT) && !defined(FIXMATH_OPTIMIZE_8BIT)
+    return fk_round_i64((int64_t)a * (int64_t)b);
+#else
+    return fix16_mul(a, b);
+#endif
+}
+
+HOT STATIC_INLINE fix16_t fk_div_fast(fix16_t a, fix16_t b)
+{
+#if !defined(FIXMATH_NO_64BIT) && !defined(FIXMATH_NO_HARD_DIVISION) && \
+    !defined(FIXMATH_OPTIMIZE_8BIT) && !defined(FIXMATH_NO_ROUNDING) && \
+    !defined(FIXMATH_NO_OVERFLOW)
+    if (b == 0)
+        return fix16_minimum;
+
+    uint64_t rem = (a < 0) ? (uint64_t)(-(uint32_t)a) : (uint64_t)(uint32_t)a;
+    uint64_t div = (b < 0) ? (uint64_t)(-(uint32_t)b) : (uint64_t)(uint32_t)b;
+
+    if (div < 1048576ULL && (rem << 17) < (div << 31))
+    {
+        uint64_t q = (rem << 17) / div;
+        fix16_t r = (fix16_t)((q + 1ULL) >> 1);
+        return ((a ^ b) < 0) ? -r : r;
+    }
+#endif
+    return fix16_div(a, b);
+}
+
+HOT STATIC_INLINE fix16_t fk_sqrt_nonneg_fast(fix16_t s0)
+{
+    if (s0 <= 0)
+        return 0;
+
+#ifdef FK_USE_HW_SQRT
+    uint64_t n = ((uint64_t)(uint32_t)s0) << 16;
+    uint64_t r = (uint64_t)sqrt((double)n);
+    if (r >= 1ULL && r < 33554432ULL)
+    {
+        uint64_t lo = (r - 1ULL) * r;
+        uint64_t hi = r * (r + 1ULL);
+        if (lo < n && n <= hi)
+            return (fix16_t)r;
+        uint64_t r1 = r + 1ULL;
+        if (hi < n && n <= r1 * (r1 + 1ULL))
+            return (fix16_t)r1;
+    }
+#endif
+    return fix16_sqrt(s0);
+}
 
 // Calculates dest = A + B * s
 HOT NONNULL
@@ -23,8 +183,8 @@ STATIC_INLINE void mf16_add_scaled(mf16 *dest, const mf16 *RESTRICT a, const mf1
     {
         for (column = 0; column < dest->columns; column++)
         {
-            register const fix16_t scaled = fix16_mul(b->data[row][column], s);
-            register fix16_t sum = fix16_add(a->data[row][column], scaled);
+            const fix16_t scaled = fk_mul(b->data[row][column], s);
+            fix16_t sum = fk_add(a->data[row][column], scaled);
 
 #ifndef FIXMATH_NO_OVERFLOW
             if (sum == fix16_overflow)
@@ -52,8 +212,8 @@ STATIC_INLINE void mf16_add_and_scale(mf16 *dest, const mf16 *RESTRICT a, const 
     {
         for (column = 0; column < dest->columns; column++)
         {
-            register const fix16_t unscaled = fix16_add(a->data[row][column], b->data[row][column]);
-            register fix16_t sum = fix16_mul(unscaled, s);
+            const fix16_t unscaled = fk_add(a->data[row][column], b->data[row][column]);
+            fix16_t sum = fk_mul(unscaled, s);
 
 #ifndef FIXMATH_NO_OVERFLOW
             if (sum == fix16_overflow)
@@ -95,13 +255,13 @@ STATIC_INLINE void mf16_mul_add(mf16 *dest, const mf16 *RESTRICT a, const mf16 *
 
         for (column = dcolumns-1; column >= 0; --column)
         {
-            fix16_t value = fa16_dot(
+            fix16_t value = fk_dot(
                 aptr, 1,
                 bptr + column, FIXMATRIX_MAX_SIZE,
-                acolumns);
+                (uint_fast8_t)acolumns);
             
             // fetch and modify current value
-            rowptr[column] = fix16_add(rowptr[column], value);
+            rowptr[column] = fk_add(rowptr[column], value);
 
 #ifndef FIXMATH_NO_OVERFLOW
             // test for overflows
@@ -142,13 +302,13 @@ STATIC_INLINE void mf16_mul_sub(mf16 *dest, const mf16 *RESTRICT a, const mf16 *
 
         for (column = dcolumns - 1; column >= 0; --column)
         {
-            fix16_t value = fa16_dot(
+            fix16_t value = fk_dot(
                 aptr, 1,
                 bptr + column, FIXMATRIX_MAX_SIZE,
-                acolumns);
+                (uint_fast8_t)acolumns);
 
             // fetch and modify current value
-            rowptr[column] = fix16_sub(rowptr[column], value);
+            rowptr[column] = fk_sub(rowptr[column], value);
 
 #ifndef FIXMATH_NO_OVERFLOW
             // test for overflows
@@ -161,7 +321,7 @@ STATIC_INLINE void mf16_mul_sub(mf16 *dest, const mf16 *RESTRICT a, const mf16 *
 
 // Calculates dest = dest + (A * B) * s
 HOT NONNULL
-STATIC_INLINE void mf16_mul_add_scaled(mf16 *dest, const mf16 *RESTRICT a, const mf16 *RESTRICT b, const register fix16_t scale)
+STATIC_INLINE void mf16_mul_add_scaled(mf16 *dest, const mf16 *RESTRICT a, const mf16 *RESTRICT b, const fix16_t scale)
 {
     int row, column;
     const int
@@ -189,13 +349,13 @@ STATIC_INLINE void mf16_mul_add_scaled(mf16 *dest, const mf16 *RESTRICT a, const
 
         for (column = dcolumns - 1; column >= 0; --column)
         {
-            fix16_t value = fa16_dot(
+            fix16_t value = fk_dot(
                 aptr, 1,
                 bptr + column, FIXMATRIX_MAX_SIZE,
-                acolumns);
+                (uint_fast8_t)acolumns);
 
             // fetch and modify current value
-            rowptr[column] = fix16_add(rowptr[column], fix16_mul(value, scale));
+            rowptr[column] = fk_add(rowptr[column], fk_mul(value, scale));
 
 #ifndef FIXMATH_NO_OVERFLOW
             // test for overflows
@@ -207,7 +367,7 @@ STATIC_INLINE void mf16_mul_add_scaled(mf16 *dest, const mf16 *RESTRICT a, const
 }
 
 HOT NONNULL
-STATIC_INLINE void mf16_mul_and_scale(mf16 *dest, const mf16 *RESTRICT a, const mf16 *RESTRICT b, const register fix16_t scalar)
+STATIC_INLINE void mf16_mul_and_scale(mf16 *dest, const mf16 *RESTRICT a, const mf16 *RESTRICT b, const fix16_t scalar)
 {
     int row, column;
     const int
@@ -235,13 +395,13 @@ STATIC_INLINE void mf16_mul_and_scale(mf16 *dest, const mf16 *RESTRICT a, const 
 
         for (column = dcolumns - 1; column >= 0; --column)
         {
-            fix16_t value = fa16_dot(
+            fix16_t value = fk_dot(
                 aptr, 1,
                 bptr + column, FIXMATRIX_MAX_SIZE,
-                acolumns);
+                (uint_fast8_t)acolumns);
 
             // modify and set current value
-            rowptr[column] = fix16_mul(value, scalar);
+            rowptr[column] = fk_mul(value, scalar);
 
 #ifndef FIXMATH_NO_OVERFLOW
             // test for overflows
@@ -253,20 +413,74 @@ STATIC_INLINE void mf16_mul_and_scale(mf16 *dest, const mf16 *RESTRICT a, const 
 }
 
 /*!
-* \brief Calculates A*B*A'
+* \brief Calculates A*B*A' without redundant full-matrix aliasing copies
 */
-NONNULL
+HOT NONNULL
 STATIC_INLINE void mf16_mul_abat(mf16 *dest, const mf16 *a, const mf16 *b)
 {
-    mf16_mul(dest, a, b);
-    mf16_mul_bt(dest, dest, a);
+    mf16 ab;
+    mf16 a_copy;
+    const mf16 *a_in = a;
+    int row, column;
+    const int arows = a->rows;
+    const int acols = a->columns;
+    const int bcols = b->columns;
+
+    if (dest == a)
+    {
+        a_copy = *a;
+        a_in = &a_copy;
+    }
+
+    ab.errors = a->errors | b->errors;
+    if (a->columns != b->rows)
+        ab.errors |= FIXMATRIX_DIMERR;
+    ab.rows = a->rows;
+    ab.columns = b->columns;
+
+    for (row = 0; row < arows; ++row)
+    {
+        const fix16_t *aptr = &a->data[row][0];
+        const fix16_t *bptr = &b->data[0][0];
+        fix16_t *abrow = &ab.data[row][0];
+        for (column = 0; column < bcols; ++column)
+        {
+            fix16_t val = fk_dot(aptr, 1, bptr + column, FIXMATRIX_MAX_SIZE, (uint_fast8_t)acols);
+            abrow[column] = val;
+#ifndef FIXMATH_NO_OVERFLOW
+            if (val == fix16_overflow)
+                ab.errors |= FIXMATRIX_OVERFLOW;
+#endif
+        }
+    }
+
+    dest->errors = ab.errors | a_in->errors;
+    if (ab.columns != a_in->columns)
+        dest->errors |= FIXMATRIX_DIMERR;
+    dest->rows = ab.rows;
+    dest->columns = a_in->rows;
+
+    for (row = 0; row < arows; ++row)
+    {
+        const fix16_t *abrow = &ab.data[row][0];
+        fix16_t *drow = &dest->data[row][0];
+        for (column = 0; column < arows; ++column)
+        {
+            fix16_t val = fk_dot(abrow, 1, &a_in->data[column][0], 1, (uint_fast8_t)bcols);
+            drow[column] = val;
+#ifndef FIXMATH_NO_OVERFLOW
+            if (val == fix16_overflow)
+                dest->errors |= FIXMATRIX_OVERFLOW;
+#endif
+        }
+    }
 }
 
 
 /*!
 * \brief Calculates A*B*A' * scalar
 */
-NONNULL
+HOT NONNULL
 STATIC_INLINE void mf16_mul_abat_s(mf16 *dest, const mf16 *a, const mf16 *b, fix16_t scalar)
 {
     mf16_mul_bt(dest, b, a);                        // dest = B * A'
@@ -276,13 +490,37 @@ STATIC_INLINE void mf16_mul_abat_s(mf16 *dest, const mf16 *a, const mf16 *b, fix
 /*!
 * \brief Calculates dest += A*B*A'
 */
-NONNULL
+HOT NONNULL
 STATIC_INLINE void mf16_mul_abat_add(mf16 *dest, const mf16 *a, const mf16 *b)
 {
-    mf16 func_temp = { a->rows, b->rows };
-    mf16_mul_bt(&func_temp, b, a);                // dest = B * A'
-    mf16_mul_add(dest, a, &func_temp);            // dest += A * dest
+    mf16 bat;
+    int row, column;
+    const int brows = b->rows;
+    const int bcols = b->columns;
+    const int arows = a->rows;
 
+    bat.errors = b->errors | a->errors;
+    if (b->columns != a->columns)
+        bat.errors |= FIXMATRIX_DIMERR;
+    bat.rows = b->rows;
+    bat.columns = a->rows;
+
+    for (row = 0; row < brows; ++row)
+    {
+        const fix16_t *bptr = &b->data[row][0];
+        fix16_t *batrow = &bat.data[row][0];
+        for (column = 0; column < arows; ++column)
+        {
+            fix16_t val = fk_dot(bptr, 1, &a->data[column][0], 1, (uint_fast8_t)bcols);
+            batrow[column] = val;
+#ifndef FIXMATH_NO_OVERFLOW
+            if (val == fix16_overflow)
+                bat.errors |= FIXMATRIX_OVERFLOW;
+#endif
+        }
+    }
+
+    mf16_mul_add(dest, a, &bat);                    // dest += A * (B * A')
 }
 
 
@@ -740,10 +978,33 @@ void kalman_correct(kalman16_t *kf, kalman16_observation_t *kfm)
     /* P = (I-K*H)*P*(I-K*H)' + K*R*K'                                      */
     /************************************************************************/
 
-    temp_HP.rows = temp_HP.columns = H->columns; // dimension (#states x #states) before filling
-    mf16_fill(&temp_HP, F16(0));                // temp_HP reset
-    mf16_fill_diagonal(&temp_HP, fix16_one);    // temp_HP to I (identity matrix)
-    mf16_mul_sub(&temp_HP, &K, H);              // temp_HP = (I-K*H)
+    /* Compute temp_HP = I - K*H in a single pass (avoids double zeroing). */
+    {
+        const int n = H->columns;
+        const int m = K.columns;
+        int r, c;
+        temp_HP.rows = (uint8_t)n;
+        temp_HP.columns = (uint8_t)n;
+        temp_HP.errors = K.errors | H->errors;
+        if (K.columns != H->rows)
+            temp_HP.errors |= FIXMATRIX_DIMERR;
+        for (r = 0; r < n; ++r)
+        {
+            const fix16_t *krow = &K.data[r][0];
+            fix16_t *trow = &temp_HP.data[r][0];
+            for (c = 0; c < n; ++c)
+            {
+                fix16_t kh = fk_dot(krow, 1, &H->data[0][c], FIXMATRIX_MAX_SIZE, (uint_fast8_t)m);
+                fix16_t diag = (r == c) ? fix16_one : 0;
+                fix16_t val = fk_sub(diag, kh);
+#ifndef FIXMATH_NO_OVERFLOW
+                if (val == fix16_overflow)
+                    temp_HP.errors |= FIXMATRIX_OVERFLOW;
+#endif
+                trow[c] = val;
+            }
+        }
+    }
     mf16_mul_abat(P, &temp_HP, P);              // P = (I-K*H)*P*(I-K*H)'
     mf16_mul_abat_add(P, &K, &kfm->R);          // P += K*R*K'
 
